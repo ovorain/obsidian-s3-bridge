@@ -1,6 +1,14 @@
 # S3 Bridge for Obsidian
 
+Two-way S3 sync for notes, attachments, community plugin installations and settings. Keeps concurrent versions and local recovery backups. Desktop and mobile compatible APIs; actual device acceptance is still pending. This is an independent community project, not an official Obsidian product.
+
 通过 S3 兼容存储在 Obsidian 桌面端和手机之间双向同步笔记、附件，以及选择同步的社区插件和 Obsidian 配置。第一次连接时合并现有文件。两台设备离线修改同一项时会保留冲突版本，并在同步状态中显示副本位置。
+
+从 [GitHub Releases](https://github.com/ovorain/obsidian-s3-bridge/releases/latest) 下载安装包。社区目录尚未完成上架，当前请按下方步骤手动安装。问题反馈请使用 [GitHub Issues](https://github.com/ovorain/obsidian-s3-bridge/issues)。
+
+## Network and privacy
+
+You need an S3-compatible service or a self-hosted S3 server and credentials. The plugin contacts only the S3 endpoint you configure to synchronize the selected vault content; it includes no telemetry, advertisements or self-updater. Your storage provider may charge for storage and requests. S3 credentials stay in this device's plugin data and are excluded from sync. Other plugins' settings may contain secrets and are uploaded when that scope is enabled. End-to-end encryption is not provided; use HTTPS and a trusted storage provider. Do not use symlinks or junctions in the synchronized tree. Source code and bundled dependency notices are included under the MIT license and their respective licenses.
 
 ## 安装和首次同步
 
