@@ -1,6 +1,6 @@
 import type { LocalApply, LocalPort, LocalUnit } from './engine';
 import { ApplyJournal, type Edit, type JournalRole } from './journal';
-import { byteHash, checkCancelled, children, decode, locate, parentOf, readExact, UnsafePath, type RawVault } from './filesystem';
+import { byteHash, checkCancelled, children, decode, locate, parentOf, readExact, replaceByRename, UnsafePath, type RawVault } from './filesystem';
 import { CONFIG_PREFIX, validateLogicalPath, validatePluginId, validateVaultPath } from './paths';
 import { isSha256Id, PLUGINS_PREFIX } from './protocol';
 import { fixedPathAllowed, GENERAL_CONFIG, PLUGIN_ID, portableKey, type VaultScope } from './settings';
@@ -10,6 +10,7 @@ export type { RawVault } from './filesystem';
 
 export interface NoteOperations {
   createParent(path: string): Promise<void>;
+  canChange(path: string, before: Uint8Array | null, after: Uint8Array | null): boolean;
   change(path: string, before: Uint8Array | null, after: Uint8Array | null, stillWritable: () => boolean,
     signal?: AbortSignal): Promise<boolean>;
 }
@@ -34,7 +35,7 @@ export class VaultAdapter implements LocalPort {
     this.pluginsDir = `${configDir}/plugins`;
     this.journal = new ApplyJournal(fs, configDir, {
       get: (path, _role, signal) => readExact(this.fs, path, signal),
-      change: (path, role, before, after, signal) => this.writeWorking(path, role, before, after, signal),
+      change: (path, role, before, after, scratch, signal) => this.writeWorking(path, role, before, after, scratch, signal),
       writable: (path, role, current) => this.editorsMatch(path, role, current),
     });
   }
@@ -66,7 +67,7 @@ export class VaultAdapter implements LocalPort {
   }
 
   private async writeWorking(path: string, role: JournalRole, before: Uint8Array | null, after: Uint8Array | null,
-    signal?: AbortSignal): Promise<boolean> {
+    scratch: string, signal?: AbortSignal): Promise<boolean> {
     const noteOps = this.isNote(path, role) ? this.options.notes : undefined;
     if (after && noteOps && parentOf(path)) {
       await locate(this.fs, path, 'file', false, signal);
@@ -86,9 +87,9 @@ export class VaultAdapter implements LocalPort {
     const canWrite = () => this.editorsMatch(path, role, before) && (after !== null || !this.openEditors(path, role).length);
     if (byteHash(current) !== byteHash(before) || !canWrite()) return false;
     checkCancelled(signal);
-    if (noteOps) return noteOps.change(path, before, after, canWrite, signal);
-    if (after === null) await this.fs.remove(path);
-    else await this.fs.writeBinary(path, new Uint8Array(after).buffer);
+    if (noteOps?.canChange(path, before, after)) return noteOps.change(path, before, after, canWrite, signal);
+    const changed = await replaceByRename(this.fs, path, before, after, scratch, canWrite, signal);
+    if (!changed) return false;
     if (role === 'primary' && !this.isNote(path, role)) this.options.onConfigChanged?.();
     return true;
   }

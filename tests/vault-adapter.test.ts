@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import S3Bridge from '../src/main';
 import { VaultAdapter, type RawVault } from '../src/vault-adapter';
 import { DEFAULT_SETTINGS, makeScope } from '../src/settings';
 import { utf8 } from '../src/crypto';
@@ -154,10 +155,10 @@ describe('Obsidian filesystem boundary', () => {
     fs.add(`${installed}/manifest.json`, '{}');
     const op = change('plugin:example', { [`${logical}main.js`]: 'old', [`${logical}manifest.json`]: '{}' },
       { [`${logical}a-new.txt`]: 'asset', [`${logical}main.js`]: 'new', [`${logical}manifest.json`]: '{"version":"2"}' });
-    fs.onWrite = (path) => { if (path === `${installed}/manifest.json`) throw new Error('interrupted'); };
+    fs.onRename = (path) => { if (path === `${installed}/manifest.json`) throw new Error('interrupted'); };
     await expect(newAdapter().apply(op)).rejects.toThrow('interrupted');
     expect(fs.text(`${installed}/main.js`)).toBe('new');
-    fs.onWrite = undefined;
+    fs.onRename = undefined;
     fs.add(`${installed}/main.js`, 'user edit after interruption');
     const restarted = newAdapter();
     await restarted.recover();
@@ -188,9 +189,9 @@ describe('apply receipt and race windows', () => {
     const destination = `${path}/${note}`;
     const op = change('file:paper.md', { [note]: 'old' }, { [note]: 'primary' });
     op.recoveries = [{ path, files: bytes({ [destination]: 'alternative' }), revisionId: '1'.repeat(64), device: 'B' }];
-    fs.onWrite = (p) => { if (p === destination) throw new Error('crash before alternative'); };
+    fs.onRename = (p) => { if (p === destination) throw new Error('crash before alternative'); };
     await expect(newAdapter().apply(op)).rejects.toThrow('crash before alternative');
-    fs.onWrite = undefined;
+    fs.onRename = undefined;
     const restarted = newAdapter();
     await restarted.recover();
     expect(await restarted.isApplied(id)).toBe(false);
@@ -206,7 +207,7 @@ describe('apply receipt and race windows', () => {
     fs.add(`${installed}/manifest.json`, '{}');
     const op = change('plugin:example', { [`${logical}main.js`]: 'old', [`${logical}manifest.json`]: '{}' },
       { [`${logical}main.js`]: 'new', [`${logical}manifest.json`]: '{}' });
-    fs.onWrite = (p) => { if (p === `${installed}/main.js`) fs.add(`${installed}/new-local.txt`, 'unscanned'); };
+    fs.onRename = (p) => { if (p === `${installed}/main.js`) fs.add(`${installed}/new-local.txt`, 'unscanned'); };
     expect(await newAdapter().apply(op)).toBe(false);
     expect(fs.text(`${installed}/main.js`)).toBe('old');
     expect(fs.text(`${installed}/new-local.txt`)).toBe('unscanned');
@@ -230,7 +231,7 @@ it('verifies conflict copies again before issuing the receipt', async () => {
   const path = recoveryPath('file:paper.md', hashUnit(manifestFromBytes(alternative))!);
   const existing = `${path}/${note}`;
   fs.add(existing, 'alternative');
-  fs.onWrite = (p) => { if (p === note) fs.add(existing, 'user changed the conflict copy'); };
+  fs.onRename = (p) => { if (p === note) fs.add(existing, 'user changed the conflict copy'); };
   const op = change('file:paper.md', { [note]: 'old' }, { [note]: 'primary' });
   op.recoveries = [{ path, files: bytes({ [existing]: 'alternative' }), revisionId: '1'.repeat(64), device: 'B' }];
   expect(await newAdapter().apply(op)).toBe(false);
@@ -247,4 +248,140 @@ it('keeps an external edit matching the candidate if it arrived after journaling
   expect(await newAdapter().apply(op)).toBe(false);
   expect(fs.text(note)).toBe('same as remote');
   expect(await newAdapter().isApplied(id)).toBe(false);
+});
+
+vi.mock('obsidian', () => ({
+  App: class {}, FileView: class {}, MarkdownView: class {}, Modal: class {}, Notice: class {},
+  Plugin: class {}, PluginSettingTab: class {}, Setting: class {}, Platform: { isDesktopApp: false },
+  requestUrl: vi.fn(),
+}));
+
+function appDouble(fs: MemoryFs) {
+  const statusBar = vi.fn(() => undefined);
+  const plugin = Object.assign(new (S3Bridge as unknown as new () => S3Bridge)(), {
+    app: {
+      vault: {
+        adapter: fs, configDir: cfg, getFileByPath: () => null,
+        modifyBinary: vi.fn(() => { throw new Error('not indexed'); }),
+        delete: vi.fn(() => { throw new Error('not indexed'); }),
+      },
+      workspace: { iterateAllLeaves: vi.fn(), onLayoutReady: vi.fn() },
+    },
+    loadData: async () => null, addSettingTab: vi.fn(), addRibbonIcon: vi.fn(), addCommand: vi.fn(),
+    addStatusBarItem: statusBar,
+  });
+  return { plugin, statusBar };
+}
+
+describe('working-file recovery across interrupted platform operations', () => {
+  it('cannot turn a short write into a publishable plugin installation after restart', async () => {
+    const { fs, newAdapter } = setup();
+    fs.add(`${installed}/main.js`, 'fully intact old package');
+    fs.add(`${installed}/manifest.json`, '{}');
+    const op = change('plugin:example', { [`${logical}main.js`]: 'fully intact old package', [`${logical}manifest.json`]: '{}' },
+      { [`${logical}main.js`]: 'fully intact new package', [`${logical}manifest.json`]: '{}' });
+    let interrupted = false;
+    fs.onWrite = (path) => {
+      if (path === `${installed}/main.js` || path.includes('/forward/next.partial')) {
+        interrupted = true;
+        fs.add(path, 'truncated');
+        throw new Error('short write');
+      }
+    };
+    await expect(newAdapter().apply(op)).rejects.toThrow('short write');
+    expect(interrupted).toBe(true);
+    fs.onWrite = undefined;
+    const restarted = newAdapter();
+    await restarted.recover();
+    expect(await restarted.isApplied(id)).toBe(false);
+    expect(fs.text(`${installed}/main.js`)).toBe('fully intact old package');
+    const row = (await restarted.scan()).find(({ unit }) => unit === 'plugin:example');
+    expect(row && 'files' in row && row.files[`${logical}main.js`].size).toBe('fully intact old package'.length);
+  });
+
+  it('restores the displaced file after an interruption between the two renames', async () => {
+    const { fs, newAdapter } = setup();
+    fs.add(note, 'original');
+    fs.onRename = (target) => { if (target === note) throw new Error('power loss before candidate rename'); };
+    await expect(newAdapter().apply(change('file:paper.md', { [note]: 'original' }, { [note]: 'candidate' }))).rejects.toThrow('power loss');
+    fs.onRename = undefined;
+    expect(fs.text(note)).toBeUndefined();
+    const local = newAdapter();
+    await local.recover();
+    expect(fs.text(note)).toBe('original');
+    expect(await local.isApplied(id)).toBe(false);
+  });
+});
+
+describe('production Obsidian boundary', () => {
+  it('applies an update and deletion to an ordinary file missing from the Vault index', async () => {
+    const { fs } = setup();
+    const path = 'assets/icon.svg';
+    fs.add(path, 'local svg');
+    const { plugin } = appDouble(fs);
+    const local = (plugin as unknown as { adapter(settings: typeof DEFAULT_SETTINGS): VaultAdapter }).adapter(DEFAULT_SETTINGS);
+    expect(await local.scan()).toEqual([expect.objectContaining({ unit: 'file:assets/icon.svg', files: expect.any(Object) })]);
+    expect(await local.apply(change('file:assets/icon.svg', { [path]: 'local svg' }, { [path]: 'remote svg' }))).toBe(true);
+    expect(fs.text(path)).toBe('remote svg');
+    expect(await local.apply({ ...change('file:assets/icon.svg', { [path]: 'remote svg' }, null), operationId: '4'.repeat(64) })).toBe(true);
+    expect(fs.text(path)).toBeUndefined();
+    expect(fs.text(`s3-bridge-recovery/backups/${'4'.repeat(64)}/before/${path}`)).toBe('remote svg');
+  });
+
+  it('initializes without a status bar on mobile and keeps the status command', async () => {
+    const { fs } = setup();
+    const { plugin, statusBar } = appDouble(fs);
+    await plugin.onload();
+    expect(statusBar).not.toHaveBeenCalled();
+    expect(plugin.addCommand).toHaveBeenCalledWith(expect.objectContaining({ id: 'status' }));
+  });
+});
+
+it('backs up an unverified rename result and restores the previous intact file before another scan', async () => {
+  const { fs, newAdapter } = setup();
+  fs.add(`${installed}/main.js`, 'intact old');
+  fs.add(`${installed}/manifest.json`, '{}');
+  fs.onRename = (target) => {
+    if (target !== `${installed}/main.js`) return;
+    const staged = [...fs.files.keys()].find((path) => path.endsWith('/forward/next'));
+    expect(staged).toBeDefined();
+    fs.files.delete(staged!);
+    fs.add(target, 'short');
+    throw new Error('rename interrupted');
+  };
+  const op = change('plugin:example', { [`${logical}main.js`]: 'intact old', [`${logical}manifest.json`]: '{}' },
+    { [`${logical}main.js`]: 'intact new', [`${logical}manifest.json`]: '{}' });
+  await expect(newAdapter().apply(op)).rejects.toThrow('rename interrupted');
+  fs.onRename = undefined;
+  const restarted = newAdapter();
+  await restarted.recover();
+  expect(fs.text(`${installed}/main.js`)).toBe('intact old');
+  expect(fs.text(`s3-bridge-recovery/backups/${id}/during/${installed}/main.js`)).toBe('short');
+  expect(await restarted.isApplied(id)).toBe(false);
+});
+
+it('can resume rollback after a second interruption between recovery renames', async () => {
+  const { fs, newAdapter } = setup();
+  fs.add(note, 'old note');
+  fs.onRename = (path) => { if (path.endsWith(`/receipts/${id}`)) throw new Error('interrupted before receipt'); };
+  await expect(newAdapter().apply(change('file:paper.md', { [note]: 'old note' }, { [note]: 'replacement note' }))).rejects.toThrow('interrupted before receipt');
+  fs.onRename = (path) => { if (path === note) throw new Error('interrupted during rollback'); };
+  await expect(newAdapter().recover()).rejects.toThrow('interrupted during rollback');
+  expect(fs.text(note)).toBeUndefined();
+  fs.onRename = undefined;
+  await newAdapter().recover();
+  expect(fs.text(note)).toBe('old note');
+  expect(await newAdapter().isApplied(id)).toBe(false);
+});
+
+it('updates indexed UTF-8 Markdown via the public Vault.process API', async () => {
+  const { fs } = setup();
+  fs.add(note, 'first');
+  const { plugin } = appDouble(fs);
+  const process = vi.fn(async (_file: unknown, update: (text: string) => string) => fs.add(note, update(fs.text(note)!)));
+  Object.assign(plugin.app.vault, { getFileByPath: () => ({ path: note }), process });
+  const local = (plugin as unknown as { adapter(settings: typeof DEFAULT_SETTINGS): VaultAdapter }).adapter(DEFAULT_SETTINGS);
+  expect(await local.apply(change('file:paper.md', { [note]: 'first' }, { [note]: 'updated' }))).toBe(true);
+  expect(process).toHaveBeenCalledOnce();
+  expect(fs.text(note)).toBe('updated');
 });

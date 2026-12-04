@@ -86,3 +86,30 @@ export async function writeOnce(fs: RawVault, path: string, bytes: Uint8Array, s
 }
 
 export function encode(value: unknown): Uint8Array { return utf8(JSON.stringify(value)); }
+
+/** Put a verified file into place through renames. The old file remains in the journal until cleanup. */
+export async function replaceByRename(fs: RawVault, path: string, before: Uint8Array | null, after: Uint8Array | null,
+  scratch: string, stillWritable: () => boolean, signal?: AbortSignal): Promise<boolean> {
+  const staged = `${scratch}/next`;
+  const displaced = `${scratch}/previous`;
+  if (after !== null) await writeOnce(fs, staged, after, signal);
+  if (before !== null && await locate(fs, displaced, 'file', true, signal)) {
+    throw new Error(`同步日志中的原文件已存在：${path}`);
+  }
+  const current = await readExact(fs, path, signal);
+  if (byteHash(current) !== byteHash(before) || !stillWritable()) return false;
+  if (before !== null) {
+    checkCancelled(signal);
+    await fs.rename(path, displaced);
+    if (byteHash(await readExact(fs, displaced, signal)) !== byteHash(before)) {
+      throw new Error(`移动前后文件内容不一致：${path}`);
+    }
+  }
+  if (after !== null) {
+    if (await locate(fs, path, 'file', false, signal)) throw new Error(`同步时目标路径出现新文件：${path}`);
+    if (!stillWritable()) throw new Error(`同步时文件开始编辑：${path}`);
+    checkCancelled(signal);
+    await fs.rename(staged, path);
+  }
+  return true;
+}

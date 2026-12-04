@@ -1,4 +1,4 @@
-import { FileView, MarkdownView, Notice, Plugin, requestUrl, type RequestUrlParam, type Vault } from 'obsidian';
+import { FileView, MarkdownView, Notice, Platform, Plugin, requestUrl, type RequestUrlParam, type Vault } from 'obsidian';
 import { hex, utf8 } from './crypto';
 import { SyncEngine, type SyncReport } from './engine';
 import { byteHash, checkCancelled, decode, UnsafePath } from './filesystem';
@@ -15,34 +15,31 @@ const modes: Record<RunMode, string> = { sync: '同步', preview: '预览', test
 function noteOperations(vault: Vault): NoteOperations {
   return {
     async createParent(path) { await vault.createFolder(path); },
+    canChange(path, before, after) {
+      if (!before || !vault.getFileByPath(path)) return false;
+      if (after === null) return true;
+      if (!path.toLowerCase().endsWith('.md')) return false;
+      try { decode(before); decode(after); return true; }
+      catch { return false; }
+    },
     async change(path, before, after, stillWritable, signal) {
       const file = vault.getFileByPath(path);
-      if ((before !== null) !== (file !== null) || !stillWritable()) return false;
+      if (!file || before === null || !stillWritable()) return false;
       checkCancelled(signal);
-      if (!file && after !== null) {
-        await vault.createBinary(path, new Uint8Array(after).buffer);
-      } else if (file && after === null) {
+      if (after === null) {
         await vault.delete(file);
-      } else if (file && before && after) {
-        let text: string | undefined;
-        if (path.toLowerCase().endsWith('.md')) {
-          try { text = decode(after); } catch { /* Preserve non-UTF-8 Markdown as binary. */ }
-        }
-        if (text === undefined) {
-          await vault.modifyBinary(file, new Uint8Array(after).buffer);
-        } else {
-          const expected = byteHash(before);
-          const replacement = text;
-          try {
-            await vault.process(file, (previous) => {
-              checkCancelled(signal);
-              if (!stillWritable() || byteHash(utf8(previous)) !== expected) throw new UnsafePath('编辑中的笔记已有更新');
-              return replacement;
-            });
-          } catch (error) {
-            if (error instanceof UnsafePath) return false;
-            throw error;
-          }
+      } else {
+        const expected = byteHash(before);
+        const replacement = decode(after);
+        try {
+          await vault.process(file, (previous) => {
+            checkCancelled(signal);
+            if (!stillWritable() || byteHash(utf8(previous)) !== expected) throw new UnsafePath('编辑中的笔记已有更新');
+            return replacement;
+          });
+        } catch (error) {
+          if (error instanceof UnsafePath) return false;
+          throw error;
         }
       }
       return true;
@@ -84,10 +81,12 @@ export default class S3Bridge extends Plugin {
     this.addCommand({ id: 'preview', name: '预览变更', callback: () => void this.run('preview') });
     this.addCommand({ id: 'test-connection', name: '测试连接', callback: () => void this.run('test') });
     this.addCommand({ id: 'status', name: '查看同步状态与恢复路径', callback: () => this.openStatus() });
-    this.statusEl = this.addStatusBarItem();
-    const statusButton = this.statusEl.createEl('button', { cls: 's3-bridge-status-button' });
-    statusButton.setAttribute('aria-label', '查看 S3 Bridge 同步状态');
-    this.registerDomEvent(statusButton, 'click', () => this.openStatus());
+    if (Platform.isDesktopApp) {
+      this.statusEl = this.addStatusBarItem();
+      const statusButton = this.statusEl.createEl('button', { cls: 's3-bridge-status-button' });
+      statusButton.setAttribute('aria-label', '查看 S3 Bridge 同步状态');
+      this.registerDomEvent(statusButton, 'click', () => this.openStatus());
+    }
     this.initialization = this.startupRecovery();
     this.refreshStatus();
     this.app.workspace.onLayoutReady(() => {

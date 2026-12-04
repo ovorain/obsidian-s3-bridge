@@ -18,10 +18,10 @@ interface Entry {
   before: string | null;
   after: string | null;
 }
-interface Index { version: 1; operationId: string; unit: string; entries: Entry[] }
+interface Index { version: 1 | 2; operationId: string; unit: string; entries: Entry[] }
 interface WorkingFiles {
   get(path: string, role: JournalRole, signal?: AbortSignal): Promise<Uint8Array | null>;
-  change(path: string, role: JournalRole, before: Uint8Array | null, after: Uint8Array | null, signal?: AbortSignal): Promise<boolean>;
+  change(path: string, role: JournalRole, before: Uint8Array | null, after: Uint8Array | null, scratch: string, signal?: AbortSignal): Promise<boolean>;
   writable(path: string, role: JournalRole, current: Uint8Array | null): boolean;
 }
 
@@ -43,6 +43,10 @@ export class ApplyJournal {
     return `${RECOVERY_ROOT}/backups/${id}/${phase}/${path}`;
   }
 
+  private workingPath(id: string, index: number, phase: 'forward' | 'rollback'): string {
+    return `${this.pending(id)}/working/${index}/${phase}`;
+  }
+
   async isApplied(id: string, signal?: AbortSignal): Promise<boolean> {
     if (!isSha256Id(id)) throw new Error('同步回执编号无效');
     const value = await readExact(this.fs, this.receipt(id), signal);
@@ -53,7 +57,7 @@ export class ApplyJournal {
 
   private validate(value: unknown, id: string): Index {
     const index = plain(value);
-    if (index.version !== 1 || index.operationId !== id || typeof index.unit !== 'string' || !Array.isArray(index.entries)) {
+    if ((index.version !== 1 && index.version !== 2) || index.operationId !== id || typeof index.unit !== 'string' || !Array.isArray(index.entries)) {
       throw new Error('恢复日志格式错误');
     }
     const unit = index.unit;
@@ -83,7 +87,7 @@ export class ApplyJournal {
       }
       return { path, role, before, after };
     });
-    return { version: 1, operationId: id, unit, entries };
+    return { version: index.version, operationId: id, unit, entries };
   }
 
   private verifyPrimary(unit: string, logical: string): void {
@@ -97,7 +101,7 @@ export class ApplyJournal {
   async commit(id: string, unit: string, edits: readonly Edit[], stillCurrent: () => Promise<boolean>, isComplete: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
     if (await this.isApplied(id, signal)) return true;
     const pending = this.pending(id);
-    const index = this.validate({ version: 1, operationId: id, unit, entries: edits.map(({ path, role, before, after }) =>
+    const index = this.validate({ version: 2, operationId: id, unit, entries: edits.map(({ path, role, before, after }) =>
       ({ path, role, before: byteHash(before), after: byteHash(after) })) }, id);
     for (const [i, edit] of edits.entries()) {
       if (edit.before) await writeOnce(this.fs, this.backup(id, 'before', edit.path), edit.before, signal);
@@ -118,7 +122,7 @@ export class ApplyJournal {
       const next = edit.after && await readExact(this.fs, `${pending}/stage/${i}`, signal);
       if (byteHash(next) !== expected.after) throw new Error('同步暂存内容校验失败');
       await writeOnce(this.fs, `${pending}/started/${i}`, utf8(id), signal);
-      if (!await this.working.change(edit.path, edit.role, previous, next, signal)) {
+      if (!await this.working.change(edit.path, edit.role, previous, next, this.workingPath(id, i, 'forward'), signal)) {
         // A guarded change returned before writing. The bytes could already match the candidate due to a user edit.
         await writeOnce(this.fs, `${pending}/skipped/${i}`, utf8(id), signal);
         await this.rollback(index, signal);
@@ -127,6 +131,7 @@ export class ApplyJournal {
       if (byteHash(await this.working.get(edit.path, edit.role, signal)) !== expected.after) {
         throw new Error(`写入后校验失败：${edit.path}`);
       }
+      await writeOnce(this.fs, `${pending}/verified/${i}`, utf8(id), signal);
     }
     if (!await isComplete()) {
       await this.rollback(index, signal);
@@ -189,7 +194,7 @@ export class ApplyJournal {
   private async rollback(index: Index, signal?: AbortSignal): Promise<void> {
     const id = index.operationId;
     const pending = this.pending(id);
-    const actionable: { entry: Entry; original: Uint8Array | null }[] = [];
+    const actionable: { i: number; entry: Entry; original: Uint8Array | null }[] = [];
     // Validate every backup before changing any working file during recovery.
     for (const [i, entry] of index.entries.entries()) {
       const skipped = await readExact(this.fs, `${pending}/skipped/${i}`, signal);
@@ -202,26 +207,47 @@ export class ApplyJournal {
       if (decode(marker) !== id) throw new Error('恢复日志写入标记损坏');
       const original = entry.before === null ? null : await readExact(this.fs, this.backup(id, 'before', entry.path), signal);
       if (byteHash(original) !== entry.before) throw new Error(`恢复副本校验失败：${entry.path}`);
-      actionable.push({ entry, original });
+      actionable.push({ i, entry, original });
     }
-    for (const { entry, original } of actionable.reverse()) {
+    for (const { i, entry, original } of actionable.reverse()) {
       const current = await this.working.get(entry.path, entry.role, signal);
       const digest = byteHash(current);
+      const forward = this.workingPath(id, i, 'forward');
+      const rollback = this.workingPath(id, i, 'rollback');
+      const displaced = await readExact(this.fs, `${forward}/previous`, signal);
+      const rollbackDisplaced = await readExact(this.fs, `${rollback}/previous`, signal);
+      if (displaced && byteHash(displaced) !== entry.before) {
+        await this.backupLaterEdit(id, entry.path, displaced, signal);
+      }
+      if (rollbackDisplaced && byteHash(rollbackDisplaced) !== entry.after) {
+        await this.backupLaterEdit(id, entry.path, rollbackDisplaced, signal);
+      }
       if (digest === entry.before) continue;
       if (!this.working.writable(entry.path, entry.role, current)) throw new Error(`请关闭编辑中的文件后重试恢复：${entry.path}`);
-      if (digest !== entry.after) {
-        // A later edit or deletion belongs to the user. Keep it in place and save a separate copy of the bytes when present.
-        if (current) {
-          const backup = this.backup(id, 'during', entry.path);
-          const existing = await readExact(this.fs, backup, signal);
-          const distinct = existing && byteHash(existing) !== digest;
-          await writeOnce(this.fs, distinct ? this.backup(id, 'during', `${digest}/${entry.path}`) : backup, current, signal);
-        }
-        continue;
+      const verified = await readExact(this.fs, `${pending}/verified/${i}`, signal);
+      const restoringPath = `${pending}/restoring/${i}`;
+      const restoring = await readExact(this.fs, restoringPath, signal);
+      if ((verified && decode(verified) !== id) || (restoring && decode(restoring) !== id)) {
+        throw new Error('恢复日志状态标记损坏');
       }
-      if (!await this.working.change(entry.path, entry.role, current, original, signal) ||
+      if (digest !== entry.after) {
+        if (current) await this.backupLaterEdit(id, entry.path, current, signal);
+        // Unknown bytes after a verified write belong to a later edit. An unverified write may be partial.
+        if (index.version === 2 && verified && !restoring) continue;
+      }
+      await writeOnce(this.fs, restoringPath, utf8(id), signal);
+      if (rollbackDisplaced && current !== null) await this.clear(rollback, signal);
+      if (!await this.working.change(entry.path, entry.role, current, original, rollback, signal) ||
         byteHash(await this.working.get(entry.path, entry.role, signal)) !== entry.before) throw new Error(`恢复时文件再次变化：${entry.path}`);
     }
     await this.clear(pending, signal);
+  }
+
+  private async backupLaterEdit(id: string, path: string, content: Uint8Array, signal?: AbortSignal): Promise<void> {
+    const destination = this.backup(id, 'during', path);
+    const previous = await readExact(this.fs, destination, signal);
+    const digest = byteHash(content);
+    const distinct = previous && byteHash(previous) !== digest;
+    await writeOnce(this.fs, distinct ? this.backup(id, 'during', `${digest}/${path}`) : destination, content, signal);
   }
 }
