@@ -41,6 +41,7 @@ export class MemoryLocal implements LocalPort {
   beforeRead?: (path: string) => void;
   beforeApply?: (change: LocalApply) => void;
   applyCount = 0;
+  private receipt?: string;
 
   set(path: string, bytes: string | Uint8Array): void {
     this.setUnit(fileUnit(path), { [path]: bytes });
@@ -73,6 +74,7 @@ export class MemoryLocal implements LocalPort {
     }
     throw new Error('Missing local file in test');
   }
+  async isApplied(operationId: string): Promise<boolean> { return this.receipt === operationId; }
   async apply(change: LocalApply): Promise<boolean> {
     this.applyCount++;
     this.beforeApply?.(change);
@@ -83,6 +85,7 @@ export class MemoryLocal implements LocalPort {
     for (const copy of change.recoveries) {
       for (const [path, bytes] of copy.files) this.recovery.set(path, bytes.slice());
     }
+    this.receipt = change.operationId;
     return true;
   }
 }

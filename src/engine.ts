@@ -1,4 +1,4 @@
-import { sha256Hex } from './crypto';
+import { hex, sha256Hex } from './crypto';
 import { blobKey, createRevision, decodeRevision, encodeRevision, PLUGINS_PREFIX, revisionKey, type Revision } from './protocol';
 import { RevisionGraph } from './revisions';
 import type { ObjectStore } from './s3';
@@ -14,8 +14,10 @@ export interface LocalPort {
   scan(signal?: AbortSignal): Promise<readonly LocalUnit[]>;
   read(path: string, signal?: AbortSignal): Promise<Uint8Array>;
   apply(change: LocalApply, signal?: AbortSignal): Promise<boolean>;
+  isApplied(operationId: string, signal?: AbortSignal): Promise<boolean>;
 }
 export interface LocalApply {
+  operationId: string;
   unit: string;
   expectedHash: string | null;
   files: FileBytes | null;
@@ -65,6 +67,13 @@ export interface SyncReport {
 
 type Scan = Map<string, LocalUnit>;
 type Baselines = Record<string, UnitBaseline>;
+
+function protectUnitAbsence(state: SyncState, unit: string): SyncState {
+  const layer = state.published[unit] ? 'published' : 'baselines';
+  const basis = state[layer][unit];
+  if (!basis || basis.protectAbsence) return state;
+  return { ...state, [layer]: { ...state[layer], [unit]: { ...basis, protectAbsence: true } } };
+}
 
 function protectBaselines(baselines: Baselines): Baselines {
   return Object.fromEntries(Object.entries(baselines).map(([unit, basis]) => [unit, { ...basis, protectAbsence: true }]));
@@ -138,14 +147,17 @@ class SyncRun {
         ...this.state, knownHeads, scopeIdentity: this.options.scope.identity,
         baselines: scopeChanged ? protectBaselines(this.state.baselines) : this.state.baselines,
         published: scopeChanged ? protectBaselines(this.state.published) : this.state.published,
+        ...(scopeChanged && this.state.pendingApply && {
+          pendingApply: { ...this.state.pendingApply, after: { ...this.state.pendingApply.after, protectAbsence: true } },
+        }),
       });
     }
-    if (this.state.pendingPublish) await this.resumePublication(this.state.pendingPublish, collisions);
-    if (this.state.pendingApply) await this.resumeApply(scan, scopeChanged);
+    if (this.state.pendingPublish) await this.resumePublication(this.state.pendingPublish, scan, collisions);
+    const deferredUnit = this.state.pendingApply ? await this.resumeApply(scan, collisions) : undefined;
     const units = new Set([...scan.keys(), ...this.graph.units(), ...Object.keys(this.state.baselines)]);
     for (const unit of [...units].sort()) {
       this.check();
-      await this.reconcile(unit, scan.get(unit), collisions.has(unit));
+      if (unit !== deferredUnit) await this.reconcile(unit, scan.get(unit), collisions.has(unit));
     }
     this.check();
     return this.report;
@@ -194,6 +206,14 @@ class SyncRun {
       Object.values(files).some(({ size }) => size > this.options.scope.maxFileBytes!);
   }
 
+  private inScope(unit: string, files: FileManifest | null, heads: readonly Revision[]): boolean {
+    return this.allowed(unit, null) && this.allowed(unit, files) && heads.every((head) => this.allowed(unit, head.files));
+  }
+
+  private withinSizeLimit(files: FileManifest | null, heads: readonly Revision[]): boolean {
+    return !this.tooLarge(files) && heads.every((head) => !this.tooLarge(head.files));
+  }
+
   private collisions(scan: Scan): Set<string> {
     const groups = [];
     for (const [unit, entry] of scan) {
@@ -221,10 +241,8 @@ class SyncRun {
   }
 
   private async protectAbsence(unit: string): Promise<void> {
-    const basis = this.basis(unit);
-    if (!basis || basis.protectAbsence) return;
-    const layer = this.state.published[unit] ? 'published' : 'baselines';
-    await this.persist({ ...this.state, [layer]: { ...this.state[layer], [unit]: { ...basis, protectAbsence: true } } });
+    const protectedState = protectUnitAbsence(this.state, unit);
+    if (protectedState !== this.state) await this.persist(protectedState);
   }
 
   private async skip(unit: string, paths: string[], reason: string, protect = true): Promise<void> {
@@ -248,15 +266,19 @@ class SyncRun {
     });
   }
 
-  private async resumePublication(revision: Revision, collisions: ReadonlySet<string>): Promise<void> {
+  private async resumePublication(revision: Revision, scan: Scan, collisions: ReadonlySet<string>): Promise<void> {
+    const { unit, files } = revision;
     const key = revisionKey(revision.id);
     this.check();
     const existing = this.graph.has(revision.id) ? revision : await this.options.store.get(key);
     if (existing instanceof Uint8Array) decodeRevision(existing, revision.id);
     if (existing === null) {
-      if (collisions.has(revision.unit) || !this.allowed(revision.unit, null) || !this.allowed(revision.unit, revision.files) || this.tooLarge(revision.files)) {
+      const heads = files === null ? this.graph.heads(unit) : [];
+      const basis = this.basis(unit);
+      const staleDeletion = files === null && (scan.has(unit) || !basis || basis.protectAbsence);
+      if (staleDeletion || collisions.has(unit) || !this.inScope(unit, files, heads) || !this.withinSizeLimit(files, heads)) {
         const { pendingPublish: _, ...rest } = this.state;
-        await this.persist(rest);
+        await this.persist(files === null ? protectUnitAbsence(rest, unit) : rest);
         return;
       }
       // The saved intent follows verified blob uploads. Recheck availability
@@ -280,37 +302,42 @@ class SyncRun {
     });
   }
 
-  private async resumeApply(scan: Scan, scopeChanged: boolean): Promise<void> {
+  private async resumeApply(scan: Scan, collisions: ReadonlySet<string>): Promise<string | undefined> {
     const { pendingApply, ...rest } = this.state;
-    const { unit, beforeHash, after } = pendingApply!;
+    const { operationId, unit, after } = pendingApply!;
+    this.check();
+    if (await this.options.local.isApplied(operationId, this.signal)) {
+      await this.setBaseline(unit, after, true);
+      return;
+    }
+
     const local = scan.get(unit);
-    const localHash = local && 'files' in local ? hashUnit(local.files) : null;
-    // Matching bytes prove the primary write reached disk. A copies-only
-    // apply cannot be inferred from that hash and is retried at the stable paths.
-    if ((!local || 'files' in local) && beforeHash !== after.hash && localHash === after.hash) {
-      const baseline = scopeChanged ? { ...after, protectAbsence: true as const } : after;
-      await this.setBaseline(unit, baseline, true);
+    const files = local && 'files' in local ? local.files : null;
+    const plannedHeads = after.heads.map((id) => this.graph.require(id, unit));
+    const currentHeads = this.graph.heads(unit);
+    // The user may have independently chosen the planned primary. Finish the
+    // outstanding copies before that choice supersedes a conflicting revision.
+    if (files && hashUnit(files) === after.hash && candidates(plannedHeads).length > 1 &&
+      !collisions.has(unit) && this.inScope(unit, files, [...plannedHeads, ...currentHeads]) &&
+      this.withinSizeLimit(files, [...plannedHeads, ...currentHeads])) {
+      const applied = await this.materialize(unit, files, after.hash, this.basis(unit), plannedHeads, operationId);
+      if (!applied) return unit;
     } else {
       await this.persist(rest);
-      if (localHash !== beforeHash || (local && 'skipped' in local)) await this.protectAbsence(unit);
     }
   }
 
   private async reconcile(unit: string, local: LocalUnit | undefined, collides: boolean): Promise<void> {
-    if (!this.allowed(unit, null)) {
-      await this.protectAbsence(unit);
-      return;
-    }
     const oldFiles = local && 'files' in local ? local.files : null;
     const paths = local && 'skipped' in local && local.paths ? [...local.paths] : unitPaths(unit, oldFiles);
     let heads = this.graph.heads(unit);
-    if (!this.allowed(unit, oldFiles) || heads.some((head) => !this.allowed(unit, head.files))) {
+    if (!this.inScope(unit, oldFiles, heads)) {
       await this.protectAbsence(unit);
       return;
     }
     if (local && 'skipped' in local) return this.skip(unit, paths, local.skipped);
     if (collides) return this.skip(unit, paths, 'Portable path collision');
-    if (this.tooLarge(oldFiles) || heads.some((head) => this.tooLarge(head.files))) {
+    if (!this.withinSizeLimit(oldFiles, heads)) {
       return this.skip(unit, paths, 'File exceeds the size limit');
     }
     const localHash = hashUnit(oldFiles);
@@ -347,14 +374,14 @@ class SyncRun {
   }
 
   private async materialize(unit: string, local: FileManifest | null, localHash: string | null,
-    baseline: UnitBaseline | undefined, heads: Revision[]): Promise<void> {
+    baseline: UnitBaseline | undefined, heads: Revision[], pendingOperationId?: string): Promise<boolean> {
     const live = candidates(heads);
     const primary: Candidate | undefined = live[0];
     const targetHash = primary?.hash ?? null;
     const headIds = heads.map(({ id }) => id).sort();
     const includesDeletion = heads.some(({ files }) => files === null);
     const conflict = live.length > 1 || (live.length > 0 && includesDeletion);
-    const reportConflict = conflict && (!baseline || !sameIds(baseline.heads, headIds));
+    const reportConflict = conflict && (pendingOperationId !== undefined || !baseline || !sameIds(baseline.heads, headIds));
     const recoveries = reportConflict ? live.slice(1) : [];
     const after = { hash: targetHash, heads: headIds };
     if (localHash !== targetHash || recoveries.length > 0) {
@@ -367,30 +394,33 @@ class SyncRun {
           copies.push({ path, revisionId: revision.id, device: revision.device,
             files: new Map([...material].map(([relative, content]) => [`${path}/${relative}`, content])) });
         }
-        await this.persist({ ...this.state, pendingApply: { unit, beforeHash: localHash, after } });
+        const operationId = pendingOperationId ?? hex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+        if (!pendingOperationId) await this.persist({ ...this.state, pendingApply: { operationId, unit, after } });
         this.check();
-        const applied = await this.options.local.apply({ unit, expectedHash: localHash, files: bytes, recoveries: copies }, this.signal);
+        const applied = await this.options.local.apply({ operationId, unit, expectedHash: localHash, files: bytes, recoveries: copies }, this.signal);
         const { pendingApply: _, ...rest } = this.state;
         if (!applied) {
           await this.persist(rest);
-          return this.skip(unit, unitPaths(unit, local), 'Local unit changed during sync', false);
+          await this.skip(unit, unitPaths(unit, local), 'Local unit changed during sync', false);
+          return false;
         }
         await this.setBaseline(unit, after, true);
       } else {
-        await this.setBaseline(unit, after);
+        await this.setBaseline(unit, after, pendingOperationId !== undefined);
       }
       if (localHash !== targetHash) {
         if (primary) this.add({ kind: 'download', unit, paths: unitPaths(unit, primary.files) });
         else this.add({ kind: 'delete', unit, paths: unitPaths(unit, local), direction: 'local' });
       }
     } else {
-      await this.setBaseline(unit, after);
+      await this.setBaseline(unit, after, pendingOperationId !== undefined);
     }
     if (reportConflict) {
       this.add({ kind: 'conflict', unit, paths: unitPaths(unit, primary?.files ?? null), includesDeletion,
         versions: live.map(({ hash, revision }, index) => ({ revisionId: revision.id, device: revision.device,
           ...(index > 0 ? { path: recoveryPath(unit, hash) } : {}) })) });
     }
+    return true;
   }
 
   private async readLocal(files: FileManifest): Promise<FileBytes | null> {

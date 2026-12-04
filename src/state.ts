@@ -16,7 +16,7 @@ export interface SyncState {
   published: Record<string, UnitBaseline>;
   knownHeads: string[];
   pendingPublish?: Revision;
-  pendingApply?: { unit: string; beforeHash: string | null; after: UnitBaseline };
+  pendingApply?: { operationId: string; unit: string; after: UnitBaseline };
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -78,7 +78,11 @@ export function parseSyncState(value: unknown): SyncState {
     const pending = object(state.pendingApply);
     const unit = string(pending.unit);
     validateUnitManifest(unit, null);
-    result.pendingApply = { unit, beforeHash: hash(pending.beforeHash), after: baseline(pending.after) };
+    // An older prerelease intent has no receipt. Retain the prior baseline.
+    if (pending.operationId !== undefined) {
+      if (!isSha256Id(pending.operationId)) throw new Error('Invalid saved apply operation ID');
+      result.pendingApply = { operationId: pending.operationId, unit, after: baseline(pending.after) };
+    }
   }
   if (result.pendingPublish && result.pendingApply) throw new Error('Invalid overlapping sync operations in saved state');
   return result;

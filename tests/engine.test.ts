@@ -225,6 +225,89 @@ describe('durability and scope', () => {
     expect(store.revisions()).toHaveLength(2);
   });
 
+  it('propagates a user deletion made after apply completed but final state could not be saved', async () => {
+    const { store, a, b } = await connected();
+    a.local.set(note, 'received successfully');
+    await a.sync();
+    const remote = store.revisions().at(-1)!;
+    b.saveHook = () => {
+      if (b.local.text(note) === 'received successfully') throw new Error('State disk failure');
+    };
+    await expect(b.sync()).rejects.toThrow('State disk failure');
+    expect(b.local.text(note)).toBe('received successfully');
+    b.local.delete(note);
+    b.saveHook = undefined;
+    expect(await b.sync()).toMatchObject({ delete: 1, download: 0 });
+    expect(store.revisions().at(-1)).toMatchObject({ files: null, parents: [remote.id] });
+    await a.sync();
+    expect(a.local.text(note)).toBeUndefined();
+    expect(b.local.text(note)).toBeUndefined();
+  });
+
+  it('retries conflict copies when an uncompleted apply is followed by a user edit matching its target', async () => {
+    const { store, a, b } = await connected();
+    b.local.set(note, 'B edit');
+    await b.sync();
+    a.local.set(note, 'A edit');
+    a.local.beforeApply = (change) => {
+      expect(new TextDecoder().decode(change.files?.get(note))).toBe('B edit');
+      throw new Error('Apply failed before writing');
+    };
+    await expect(a.sync()).rejects.toThrow('Apply failed before writing');
+    expect(a.local.recovery.size).toBe(0);
+    a.local.set(note, 'B edit');
+    a.local.beforeApply = undefined;
+    expect(await a.sync()).toMatchObject({ upload: 0, conflict: 1 });
+    expect(a.local.text(note)).toBe('B edit');
+    expect(a.local.texts()).toContain('A edit');
+    expect(store.revisions()).toHaveLength(3);
+  });
+
+  it('does not retry an unpublished deletion after the scan marks the unit unreadable', async () => {
+    const { store, a, b } = await connected();
+    a.local.delete(note);
+    store.putHook = (key) => { if (key.startsWith(REVISIONS_PREFIX)) throw new Error('Offline during publication'); };
+    await expect(a.sync()).rejects.toThrow('Offline');
+    store.putHook = undefined;
+    a.local.set(note, 'base');
+    a.local.skipped.set(unit, 'unreadable');
+    expect(await a.sync()).toMatchObject({ skipped: 1, delete: 0 });
+    await b.sync();
+    expect(b.local.text(note)).toBe('base');
+    expect(store.revisions()).toHaveLength(1);
+  });
+
+  it('does not retry an unpublished deletion after the live head exceeds the current size limit', async () => {
+    const { store, a, b } = await connected();
+    a.local.delete(note);
+    store.putHook = (key) => { if (key.startsWith(REVISIONS_PREFIX)) throw new Error('Offline during publication'); };
+    await expect(a.sync()).rejects.toThrow('Offline');
+    store.putHook = undefined;
+    a.scope = { identity: '2-byte limit', maxFileBytes: 2, includes: () => true };
+    expect(await a.sync()).toMatchObject({ skipped: 1, delete: 0 });
+    await b.sync();
+    expect(b.local.text(note)).toBe('base');
+    expect(store.revisions()).toHaveLength(1);
+  });
+
+  it('keeps an unreadable unit protected if sync is cancelled while dropping its unpublished deletion', async () => {
+    const { store, a, b } = await connected();
+    a.local.delete(note);
+    store.putHook = (key) => { if (key.startsWith(REVISIONS_PREFIX)) throw new Error('Offline during publication'); };
+    await expect(a.sync()).rejects.toThrow('Offline');
+    store.putHook = undefined;
+    a.local.skipped.set(unit, 'unreadable');
+    const controller = new AbortController();
+    a.saveHook = (state) => { if (!state.pendingPublish) controller.abort(); };
+    await expect(a.engine().sync({ signal: controller.signal })).rejects.toThrow('cancelled');
+    a.local.skipped.clear();
+    a.saveHook = undefined;
+    expect(await a.sync()).toMatchObject({ delete: 0, download: 1 });
+    await b.sync();
+    expect(b.local.text(note)).toBe('base');
+    expect(store.revisions()).toHaveLength(1);
+  });
+
   it('retains the applied baseline when a confirmed upload is followed by a declined local apply', async () => {
     const { store, a, b } = await connected();
     const applied = structuredClone(a.state!.baselines[unit]);
