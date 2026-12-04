@@ -1,0 +1,8 @@
+node_modules/
+dist/
+coverage/
+work/
+.superpowers/
+main.js
+*.zip
+
