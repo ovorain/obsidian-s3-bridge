@@ -1,0 +1,9 @@
+{
+  "id": "s3-bridge",
+  "name": "S3 Bridge",
+  "version": "0.1.0",
+  "minAppVersion": "1.6.0",
+  "description": "Sync notes, attachments, and other plugins through your S3-compatible storage.",
+  "author": "S3 Bridge contributors",
+  "isDesktopOnly": false
+}
