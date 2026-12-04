@@ -1,0 +1,28 @@
+.s3-bridge-settings-hint,
+.s3-bridge-callout {
+  padding: .75rem 1rem;
+  margin-block: .7rem;
+  border-inline-start: 3px solid var(--interactive-accent);
+  background: var(--background-secondary);
+}
+.s3-bridge-tools .setting-item-control { flex-wrap: wrap; }
+.s3-bridge-settings textarea { min-width: min(15rem, 100%); min-height: 5rem; }
+.s3-bridge-muted { color: var(--text-muted); }
+.s3-bridge-counts { font-weight: var(--font-semibold, 600); }
+.s3-bridge-changes { padding-inline-start: 1.25rem; }
+.s3-bridge-changes > li { margin-block: .55rem; }
+.s3-bridge-changes code,
+.s3-bridge-recovery-row code { display: block; overflow-wrap: anywhere; white-space: normal; }
+.s3-bridge-error { overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text-error); }
+.s3-bridge-version,
+.s3-bridge-recovery-row { margin-block: .5rem; }
+.s3-bridge-status-button {
+  border: 0;
+  padding: 0;
+  height: auto;
+  background: transparent;
+  color: inherit;
+  box-shadow: none;
+  font-size: inherit;
+  cursor: pointer;
+}
