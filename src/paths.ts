@@ -4,12 +4,19 @@ export const CONFIG_PREFIX = `${CONFIG_ROOT}/`;
 const unsafeSegment = /[\p{Cc}\p{Cs}<>:"/\\|?*]/u;
 const windowsDevice = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)$/i;
 
+// Windows can resolve a generated 8.3 name to a different long filename.
+// Reserve this shape on every device, even when it is a literal name on disk.
+const windowsShortName = /^(?=[^.]{2,8}(?:\.|$))[^. ]*~[0-9]+(?:\.[^. ]{1,3})?$/u;
+
 export function validatePathSegment(segment: string): string {
   if (typeof segment !== 'string' || !segment || unsafeSegment.test(segment) || /[. ]$/.test(segment)) {
     throw new Error('Invalid path segment: use a portable filename without traversal, control characters, or a trailing dot or space');
   }
   if (windowsDevice.test(segment.split('.', 1)[0].trimEnd())) {
     throw new Error('Invalid path segment: Windows reserves this device name');
+  }
+  if (windowsShortName.test(segment)) {
+    throw new Error('Invalid path segment: rename this file or folder to avoid a Windows short name alias');
   }
   return segment;
 }

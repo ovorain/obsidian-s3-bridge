@@ -31,6 +31,19 @@ describe('sync paths', () => {
     expect(() => validateLogicalPath(path)).toThrow(/path/i);
   });
 
+  it.each(['LONGNA~1.TXT', 'nested/longna~1.txt', 'PLUGIN~2/main.js', 'nested/AB~123.md'])(
+    'rejects a Windows short-name alias in path %s', (path) => {
+      expect(() => validateLogicalPath(path)).toThrow(/Windows short name/i);
+      expect(() => validateVaultPath(path)).toThrow(/Windows short name/i);
+    },
+  );
+
+  it.each(['Long Name.txt', 'proposal~1.md', 'report~2.markdown', 'report~2.tar.gz', 'draft~notes.md'])(
+    'accepts %s as a regular filename', (path) => {
+      expect(validateLogicalPath(path)).toBe(path);
+    },
+  );
+
   it('accepts portable paths and reserves the config namespace in physical vault paths', () => {
     expect(validateLogicalPath('笔记/one.md')).toBe('笔记/one.md');
     expect(validateLogicalPath('@config/plugins/valid/data.json')).toBe('@config/plugins/valid/data.json');
@@ -91,6 +104,16 @@ describe('revision wire format', () => {
     expect(() => createRevision(plugin({ [base + 'café']: ref, [base + 'cafe\u0301']: ref }))).toThrow(/collid/i);
     expect(() => createRevision(plugin({ [base + 'x']: ref, [base + 'X/y']: ref }))).toThrow(/collid/i);
     expect(() => createRevision(plugin({ [base + 'assets/a']: ref, [base + 'Assets/b']: ref }))).toThrow(/collid/i);
+  });
+
+  it('rejects a plugin revision with both a long name and its Windows short name', () => {
+    const base = '@config/plugins/example-plugin/';
+    const longName = `${base}Long Name.txt`;
+    const alias = `${base}LONGNA~1.TXT`;
+    const reference = `{"hash":"${hash}","size":1}`;
+    const canonical = `{"device":"laptop","files":{"${alias}":${reference},"${longName}":${reference}},"format":1,"parents":[],"time":"${time}","unit":"plugin:example-plugin"}`;
+    const wire = `{"id":"${referenceId(canonical)}",${canonical.slice(1)}`;
+    expect(() => decodeRevision(encoder.encode(wire))).toThrow(/Windows short name/i);
   });
 
   it('treats prototype names as plain filenames and rejects inherited metadata', () => {
