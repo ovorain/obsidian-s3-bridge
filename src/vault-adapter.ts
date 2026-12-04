@@ -35,7 +35,8 @@ export class VaultAdapter implements LocalPort {
     this.pluginsDir = `${configDir}/plugins`;
     this.journal = new ApplyJournal(fs, configDir, {
       get: (path, _role, signal) => readExact(this.fs, path, signal),
-      change: (path, role, before, after, scratch, signal) => this.writeWorking(path, role, before, after, scratch, signal),
+      change: (path, role, before, after, scratch, beforeMutation, signal) =>
+        this.writeWorking(path, role, before, after, scratch, beforeMutation, signal),
       writable: (path, role, current) => this.editorsMatch(path, role, current),
     });
   }
@@ -67,7 +68,7 @@ export class VaultAdapter implements LocalPort {
   }
 
   private async writeWorking(path: string, role: JournalRole, before: Uint8Array | null, after: Uint8Array | null,
-    scratch: string, signal?: AbortSignal): Promise<boolean> {
+    scratch: string, beforeMutation: () => Promise<void>, signal?: AbortSignal): Promise<boolean> {
     const noteOps = this.isNote(path, role) ? this.options.notes : undefined;
     if (after && noteOps && parentOf(path)) {
       await locate(this.fs, path, 'file', false, signal);
@@ -87,8 +88,12 @@ export class VaultAdapter implements LocalPort {
     const canWrite = () => this.editorsMatch(path, role, before) && (after !== null || !this.openEditors(path, role).length);
     if (byteHash(current) !== byteHash(before) || !canWrite()) return false;
     checkCancelled(signal);
-    if (noteOps?.canChange(path, before, after)) return noteOps.change(path, before, after, canWrite, signal);
-    const changed = await replaceByRename(this.fs, path, before, after, scratch, canWrite, signal);
+    if (noteOps?.canChange(path, before, after)) {
+      await beforeMutation();
+      if (byteHash(await readExact(this.fs, path, signal)) !== byteHash(before) || !canWrite()) return false;
+      return noteOps.change(path, before, after, canWrite, signal);
+    }
+    const changed = await replaceByRename(this.fs, path, before, after, scratch, canWrite, beforeMutation, signal);
     if (!changed) return false;
     if (role === 'primary' && !this.isNote(path, role)) this.options.onConfigChanged?.();
     return true;

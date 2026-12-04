@@ -21,7 +21,8 @@ interface Entry {
 interface Index { version: 1 | 2; operationId: string; unit: string; entries: Entry[] }
 interface WorkingFiles {
   get(path: string, role: JournalRole, signal?: AbortSignal): Promise<Uint8Array | null>;
-  change(path: string, role: JournalRole, before: Uint8Array | null, after: Uint8Array | null, scratch: string, signal?: AbortSignal): Promise<boolean>;
+  change(path: string, role: JournalRole, before: Uint8Array | null, after: Uint8Array | null, scratch: string,
+    beforeMutation: () => Promise<void>, signal?: AbortSignal): Promise<boolean>;
   writable(path: string, role: JournalRole, current: Uint8Array | null): boolean;
 }
 
@@ -121,10 +122,14 @@ export class ApplyJournal {
       }
       const next = edit.after && await readExact(this.fs, `${pending}/stage/${i}`, signal);
       if (byteHash(next) !== expected.after) throw new Error('同步暂存内容校验失败');
-      await writeOnce(this.fs, `${pending}/started/${i}`, utf8(id), signal);
-      if (!await this.working.change(edit.path, edit.role, previous, next, this.workingPath(id, i, 'forward'), signal)) {
-        // A guarded change returned before writing. The bytes could already match the candidate due to a user edit.
-        await writeOnce(this.fs, `${pending}/skipped/${i}`, utf8(id), signal);
+      let started = false;
+      const begin = async () => {
+        await writeOnce(this.fs, `${pending}/started/${i}`, utf8(id), signal);
+        started = true;
+      };
+      if (!await this.working.change(edit.path, edit.role, previous, next, this.workingPath(id, i, 'forward'), begin, signal)) {
+        // A user edit during the marker write can make the guarded change return without writing.
+        if (started) await writeOnce(this.fs, `${pending}/skipped/${i}`, utf8(id), signal);
         await this.rollback(index, signal);
         return false;
       }
@@ -235,9 +240,9 @@ export class ApplyJournal {
         // Unknown bytes after a verified write belong to a later edit. An unverified write may be partial.
         if (index.version === 2 && verified && !restoring) continue;
       }
-      await writeOnce(this.fs, restoringPath, utf8(id), signal);
       if (rollbackDisplaced && current !== null) await this.clear(rollback, signal);
-      if (!await this.working.change(entry.path, entry.role, current, original, rollback, signal) ||
+      const begin = () => writeOnce(this.fs, restoringPath, utf8(id), signal);
+      if (!await this.working.change(entry.path, entry.role, current, original, rollback, begin, signal) ||
         byteHash(await this.working.get(entry.path, entry.role, signal)) !== entry.before) throw new Error(`恢复时文件再次变化：${entry.path}`);
     }
     await this.clear(pending, signal);

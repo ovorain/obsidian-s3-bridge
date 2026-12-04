@@ -89,15 +89,17 @@ export function encode(value: unknown): Uint8Array { return utf8(JSON.stringify(
 
 /** Put a verified file into place through renames. The old file remains in the journal until cleanup. */
 export async function replaceByRename(fs: RawVault, path: string, before: Uint8Array | null, after: Uint8Array | null,
-  scratch: string, stillWritable: () => boolean, signal?: AbortSignal): Promise<boolean> {
+  scratch: string, stillWritable: () => boolean, beforeMutation: () => Promise<void>, signal?: AbortSignal): Promise<boolean> {
   const staged = `${scratch}/next`;
   const displaced = `${scratch}/previous`;
   if (after !== null) await writeOnce(fs, staged, after, signal);
   if (before !== null && await locate(fs, displaced, 'file', true, signal)) {
     throw new Error(`同步日志中的原文件已存在：${path}`);
   }
-  const current = await readExact(fs, path, signal);
-  if (byteHash(current) !== byteHash(before) || !stillWritable()) return false;
+  const matches = async () => byteHash(await readExact(fs, path, signal)) === byteHash(before) && stillWritable();
+  if (!await matches()) return false;
+  await beforeMutation();
+  if (!await matches()) return false;
   if (before !== null) {
     checkCancelled(signal);
     await fs.rename(path, displaced);

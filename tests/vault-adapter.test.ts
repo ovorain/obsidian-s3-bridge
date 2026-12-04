@@ -299,6 +299,30 @@ describe('working-file recovery across interrupted platform operations', () => {
     expect(row && 'files' in row && row.files[`${logical}main.js`].size).toBe('fully intact old package'.length);
   });
 
+  it('preserves an edit to the original after staging failed before touching the live file', async () => {
+    const { fs, newAdapter } = setup();
+    const path = `${installed}/main.js`;
+    fs.add(path, 'intact old package');
+    fs.add(`${installed}/manifest.json`, '{}');
+    fs.onWrite = (destination) => {
+      if (!destination.endsWith('/forward/next.partial')) return;
+      fs.add(destination, 'short staged bytes');
+      throw new Error('staging failed');
+    };
+    const op = change('plugin:example',
+      { [`${logical}main.js`]: 'intact old package', [`${logical}manifest.json`]: '{}' },
+      { [`${logical}main.js`]: 'remote update', [`${logical}manifest.json`]: '{}' });
+    await expect(newAdapter().apply(op)).rejects.toThrow('staging failed');
+    expect(fs.text(path)).toBe('intact old package');
+    fs.onWrite = undefined;
+    fs.add(path, 'user edit after staging failed');
+    const restarted = newAdapter();
+    await restarted.recover();
+    expect(await restarted.isApplied(id)).toBe(false);
+    expect(fs.text(path)).toBe('user edit after staging failed');
+    expect(decoder.decode(await restarted.read(`${logical}main.js`))).toBe('user edit after staging failed');
+  });
+
   it('restores the displaced file after an interruption between the two renames', async () => {
     const { fs, newAdapter } = setup();
     fs.add(note, 'original');
